@@ -1,18 +1,22 @@
 """Search local UTF-8 text files without modifying them."""
 
 import argparse
+import math
 import os
 import re
 import sys
 import sqlite3
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 
+import fulltext
 from core import (DEFAULT_DIRECTORY, LineMatch, SearchResult, discover_files,
                   make_excerpt, validate_directory)
 from engine import Index, brute_force
 from persistent import sqlite_search
+from ranked import DocumentHit, RankedResult, search_ranked
 from storage import Store
 
 
@@ -72,8 +76,34 @@ def display_results(result: SearchResult) -> None:
     print(f"Search time: {result.elapsed:.6f} seconds")
 
 
-HELP = """Modes: :sqlite (saved snapshot), :indexed (fresh RAM index), :brute, :literal
-:rebuild refreshes SQLite in sqlite mode, otherwise builds the RAM index.
+def highlighted(hit: DocumentHit, color: bool) -> str:
+    opening, closing = ("\033[1;33m", "\033[0m") if color else ("[[", "]]")
+    text = hit.excerpt.replace("\033", "?")
+    for start, end in reversed(hit.highlights):
+        text = text[:start] + opening + text[start:end] + closing + text[end:]
+    return text
+
+
+def display_ranked(result: RankedResult) -> None:
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ and (
+        os.name != "nt" or "WT_SESSION" in os.environ)
+    if result.warnings:
+        print("Incomplete snapshot. See :stats for warnings.")
+    for rank, hit in enumerate(result.hits, 1):
+        modified = datetime.fromtimestamp(hit.mtime_ns / 1e9, timezone.utc)
+        print(f"{rank}. {hit.path.name} | {hit.path} | score {hit.score:.7g}")
+        print(f"   {hit.path.suffix} | {hit.size} bytes | {modified:%Y-%m-%d %H:%M:%S} UTC")
+        print(f"   line {hit.line} | Occurrences: {hit.occurrences} | {highlighted(hit, color)}")
+    if not result.total:
+        print("No matches found.")
+    print(f"Matching files: {result.total} | Displayed: {len(result.hits)}")
+    print(f"Search time: {result.elapsed:.6f} seconds")
+
+
+HELP = """Modes: :fts (ranked, supports word*), :sqlite (saved snapshot), :indexed (fresh RAM index), :brute, :literal
+:ranking bm25 or :ranking tfidf selects FTS scoring. :limit 20 sets the result cap.
+:rebuild refreshes both saved indexes in fts/sqlite, otherwise builds RAM.
+:check verifies a saved database.
 :stats shows index details. :help repeats this message. :quit exits.
 Use words for AND and double quotes for phrases outside literal mode."""
 
@@ -82,7 +112,9 @@ def show_stats(store: Store) -> None:
     built, files, terms, tokens = store.stats()
     print(f"Database: {store.path} ({store.path.stat().st_size} bytes)")
     print(f"Last saved snapshot: {built} UTC | {files} files, {terms} terms, {tokens} tokens")
-    print("Changes require :rebuild in SQLite mode.")
+    print(f"Schema {store.version}. Refresh saved data with :rebuild in fts or sqlite.")
+    if store.version == 2 and fulltext.available():
+        print("FTS5 entries:", store.db.execute("SELECT count(*) FROM ft").fetchone()[0])
     for warning in store.warnings():
         print(f"Warning: {warning}", file=sys.stderr)
 
@@ -94,10 +126,17 @@ def session(args: argparse.Namespace, stack: ExitStack) -> int:
 
     def select(target: str, refresh: bool = False) -> None:
         nonlocal index, store, mode
-        if target == "sqlite":
+        if target in ("fts", "sqlite"):
+            supported = fulltext.available()
+            if target == "fts" and not supported:
+                raise ValueError("SQLite FTS5 unavailable. Use --mode sqlite for positional search.")
             if store is None:
-                store = stack.enter_context(Store(root, args.db))
+                store = stack.enter_context(Store(root, args.db, fts=supported))
                 print(f"Database open: {store.open_time:.6f} seconds")
+                if store.migration_time:
+                    print(f"Migrated saved index to v2 in {store.migration_time:.6f} seconds")
+            if refresh and store.version == 2 and not supported:
+                raise ValueError("Rebuilding v2 requires FTS5. Use --mode sqlite with a new --db.")
             if refresh or not store.ready:
                 print(f"SQLite build: {store.rebuild():.6f} seconds")
             else:
@@ -110,6 +149,8 @@ def session(args: argparse.Namespace, stack: ExitStack) -> int:
             memory_stats()
         mode = target
         print(f"Mode: {mode}")
+        if mode == "fts":
+            print(f"Ranking: {args.ranking} | Limit: {args.limit} | BM25 filename weight: {args.filename_boost}")
 
     def memory_stats():
         print(f"Indexed {len(index.documents)} files, {len(index.postings)} terms, "
@@ -125,17 +166,42 @@ def session(args: argparse.Namespace, stack: ExitStack) -> int:
                 return 0
             if query == ":help":
                 print(HELP)
+            elif query.split()[:1] == [":ranking"]:
+                value = query[8:].strip()
+                if value not in ("bm25", "tfidf"):
+                    raise ValueError("Use :ranking bm25 or :ranking tfidf")
+                args.ranking = value
+                print("FTS ranking:", value)
+            elif query.split()[:1] == [":limit"]:
+                value = query[6:].strip()
+                if not value.isdecimal() or int(value) < 1:
+                    raise ValueError("Use :limit followed by a positive integer")
+                args.limit = int(value)
+                print("FTS limit:", args.limit)
+            elif query == ":check":
+                if mode not in ("fts", "sqlite"):
+                    raise ValueError("Select :sqlite or :fts first.")
+                if store.version == 2 and not fulltext.available():
+                    raise ValueError("Checking both indexes requires FTS5.")
+                with store.db:
+                    store.db.execute("BEGIN")
+                    store.check_base()
+                    if store.version == 2:
+                        fulltext.check(store.db)
+                print("Index integrity OK")
             elif query == ":stats":
-                if mode == "sqlite":
+                if mode in ("fts", "sqlite"):
                     show_stats(store)
                 elif mode == "indexed":
                     memory_stats()
                 else:
                     print("Live scan. No active index.")
-            elif query in (":indexed", ":brute", ":literal", ":sqlite"):
+            elif query in (":indexed", ":brute", ":literal", ":sqlite", ":fts"):
                 select(query[1:])
             elif query == ":rebuild":
-                select("sqlite" if mode == "sqlite" else "indexed", True)
+                select(mode if mode in ("fts", "sqlite") else "indexed", True)
+            elif mode == "fts":
+                display_ranked(search_ranked(store, query, args.ranking, args.limit, args.filename_boost))
             elif mode == "sqlite":
                 display_results(sqlite_search(store, query))
             elif mode == "indexed":
@@ -152,10 +218,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path, default=DEFAULT_DIRECTORY,
                         help="folder to search (default: documents next to search.py)")
-    parser.add_argument("--mode", choices=["sqlite", "indexed", "brute", "literal"],
-                        default="sqlite")
+    parser.add_argument("--mode", choices=["fts", "sqlite", "indexed", "brute", "literal"],
+                        default="fts")
+    parser.add_argument("--ranking", choices=["bm25", "tfidf"], default="bm25")
+    parser.add_argument("--filename-boost", type=float, default=3.0)
+    parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--db", type=Path, help="LocalFind .sqlite3, .sqlite or .db path")
     args = parser.parse_args()
+    if args.limit < 1 or not math.isfinite(args.filename_boost) or not 0 <= args.filename_boost <= 100:
+        parser.error("Use a positive limit and a filename weight from 0 to 100.")
     try:
         validate_directory(args.directory)
         with ExitStack() as stack:

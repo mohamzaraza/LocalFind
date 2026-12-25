@@ -7,10 +7,11 @@ import sqlite3
 from pathlib import Path
 from time import perf_counter
 
+import fulltext
 from core import read_documents, validate_directory
 from tokenizer import words
 
-VERSION = 1
+VERSION = 2
 SCHEMA = (
     """CREATE TABLE collection(
         id INTEGER PRIMARY KEY CHECK(id=1), root TEXT UNIQUE NOT NULL,
@@ -41,8 +42,9 @@ def default_path(root: Path) -> Path:
 class Store:
     """Use as a context manager. Opening never triggers document extraction."""
 
-    def __init__(self, root: Path, path: Path | None = None):
+    def __init__(self, root: Path, path: Path | None = None, *, fts: bool = True):
         started = perf_counter()
+        self.migration_time = 0.0
         self.root = root.resolve()
         self.path = (path or default_path(self.root)).resolve()
         if self.path.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
@@ -58,12 +60,20 @@ class Store:
                 if not existing:
                     for statement in SCHEMA:
                         self.db.execute(statement)
-                    self.db.execute(f"PRAGMA user_version={VERSION}")
+                    self.db.execute("PRAGMA user_version=1")
                 self.validate()
+                if self.version == 1 and fts:
+                    migration = perf_counter()
+                    self.check_base()
+                    fulltext.upgrade(self.db)
+                    self.db.execute(f"PRAGMA user_version={VERSION}")
+                    self.validate()
+                    if existing:
+                        self.migration_time = perf_counter() - migration
         except BaseException:
             self.db.close()
             raise
-        self.open_time = perf_counter() - started
+        self.open_time = perf_counter() - started - self.migration_time
 
     def __enter__(self):
         return self
@@ -73,10 +83,16 @@ class Store:
 
     def validate(self) -> None:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        definitions = {row[0] for row in self.db.execute(
-            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")}
-        if version != VERSION or definitions != set(SCHEMA):
+        objects = dict(self.db.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL"))
+        if version == VERSION:
+            if objects.pop("ft", None) != fulltext.DDL or not fulltext.SHADOWS <= objects.keys():
+                raise sqlite3.DatabaseError("Invalid FTS5 schema")
+            for name in fulltext.SHADOWS:
+                objects.pop(name)
+        if version not in (1, VERSION) or set(objects.values()) != set(SCHEMA):
             raise sqlite3.DatabaseError("Incompatible LocalFind schema or version")
+        self.version = version
         row = self.db.execute("SELECT root FROM collection").fetchone()
         if row and row[0] != str(self.root):
             raise sqlite3.DatabaseError("Database belongs to another directory")
@@ -88,6 +104,11 @@ class Store:
     def warnings(self) -> list[str]:
         return json.loads(self.db.execute("SELECT warnings FROM collection").fetchone()[0])
 
+    def check_base(self) -> None:
+        if (self.db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
+                or self.db.execute("PRAGMA foreign_key_check").fetchone()):
+            raise sqlite3.DatabaseError("Snapshot failed integrity checks")
+
     def rebuild(self) -> float:
         """Commit a complete replacement or roll back on any exception."""
         started = perf_counter()
@@ -98,9 +119,10 @@ class Store:
             self.validate()
             replacing = self.ready
             if replacing:
-                if (self.db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
-                        or self.db.execute("PRAGMA foreign_key_check").fetchone()):
-                    raise sqlite3.DatabaseError("Snapshot failed integrity checks")
+                self.check_base()
+                if self.version == VERSION:
+                    fulltext.check(self.db)
+                    self.db.execute("INSERT INTO ft(ft) VALUES('delete-all')")
                 self.db.execute("DELETE FROM collection")
                 self.db.execute("DELETE FROM terms")
             self.db.execute("INSERT INTO collection(id,root,warnings) VALUES(1,?,?)",
@@ -111,6 +133,8 @@ class Store:
             if errors and (replacing or not self.db.execute("SELECT 1 FROM documents").fetchone()):
                 raise OSError(f"Build cancelled due to read errors. {errors[0]}")
             self.db.execute("UPDATE collection SET warnings=?", (json.dumps(errors),))
+            if self.version == VERSION:
+                fulltext.check(self.db)
         return perf_counter() - started
 
     def _insert(self, path: Path, lines: list[str], vocabulary: dict[str, int]) -> None:
@@ -120,6 +144,8 @@ class Store:
                VALUES(1,?,?,?,?,?,?)""",
             (str(path), path.name, path.suffix, stat.st_size, stat.st_mtime_ns,
              json.dumps(lines, ensure_ascii=False))).lastrowid
+        if self.version == VERSION:
+            fulltext.insert(self.db, doc, path.name, lines)
         groups = {}
         for number, line in enumerate(lines, 1):
             for offset, (word, start, end) in enumerate(words(line)):

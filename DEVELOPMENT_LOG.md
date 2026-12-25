@@ -191,3 +191,171 @@ large-document memory use or cold disk access.
 Snapshots are unencrypted, manual and TXT-only. Keep generated data private.
 RAM during construction includes the vocabulary and current document. The CLI
 requires an existing root. No automatic synchronization, ranking or FTS.
+
+## 2026-12-25 | Week 4 and Phase 1
+
+### Architecture and migration
+
+The default CLI now selects ranked FTS5 with native BM25. fulltext.py builds
+a contentless virtual table ft(body, filename) with rowid equal to documents.id.
+A regular FTS table would duplicate normalized text. External content would
+require a view or extra columns to project JSON lines into compatible token
+streams and keep them synchronized. Contentless FTS needs only the index and
+SQLite shadow tables. The current whole-snapshot refresh can use delete-all.
+Future per-file updates will need deliberate deletion semantics.
+
+Opening a supported v1 snapshot checks schema, root, database integrity and
+foreign keys, projects stored text, checks FTS integrity and compares IDs in
+both directions before committing user_version 2. Existing tables are untouched.
+Creation, migration and rebuild each use transactions. A failed index write
+rolls back both representations. Reopening v2 validates definitions without
+replaying migration. :check performs deeper checks on demand. Unknown versions
+are rejected. The ID check does not prove every token is correct.
+
+An independent migration check used storage.py, tokenizer.py and core.py
+from commit be3163a to build a real v1 fixture. With both TXT sources moved
+out of the temporary root, v2 retrieved two phrase hits and a new process
+returned both saved documents for network. Automated tests also force rollback
+and compare all five original tables before and after migration.
+
+### Tokens and query grammar
+
+The FTS projection uses ASCII x plus hexadecimal UTF-8 for each Python
+normalized token. This preserves combining marks, compatibility forms and
+prefixes across SQLite tokenizer versions. Tokens over 16000 bytes retain
+that prefix plus a SHA-256 suffix to avoid FTS token truncation. A reserved z
+between lines prevents cross-line phrases. Filenames include extension tokens.
+Encoded lengths increase dictionary space. Line markers affect BM25 length.
+The shared Python parser supplies distinct AND clauses and quoted phrases.
+The ranked parser adds standalone trailing-star prefixes. Generated quoted
+keys, fixed syntax and bound MATCH parameters prevent operator injection.
+
+The bundled SQLite successfully ran snippet(), highlight() and bm25() in a
+probe. Contentless columns cannot supply readable original text to snippet
+or highlight. Stored character offsets instead give original spelling and
+line references. ranked.py selects top IDs before loading their documents,
+then returns metadata, highlight spans and an excerpt separate from terminal
+presentation. One hit per document uses its first matching line. core.extract_lines
+is the TXT extraction boundary for future readers.
+
+### Scoring
+
+For N documents, df documents containing term t, and tf body occurrences in d,
+TF-IDF sums (1 + ln(tf)) * (1 + ln((N+1)/(df+1))) over distinct matching
+normalized query terms. Zero frequency contributes zero. The logarithm dampens
+repetition, smoothing avoids division by zero and the offset keeps ubiquitous
+terms useful. A window count over one posting per term/document provides df.
+Phrase terms score individually after filtering. Prefixes expand to distinct
+vocabulary words. Repeating query words adds no extra weight. No length
+normalization or filename weighting is applied.
+
+For red in two of three files, IDF is 1 + ln(4/3) = 1.28768. One occurrence
+scores 1.28768 and three score about 2.70235. A long catalog can win even
+if a short guide is more useful.
+
+Native SQLite bm25(ft,1.0,3.0) uses frequency saturation and document length
+normalization. Lower native values are better, so the displayed score is
+negated. Filename weight is configurable. A body-only MATCH gates eligibility.
+A second MATCH scores both columns. Thus a name can help a qualifying document
+but cannot qualify it alone. In a test a one-word document containing red
+beats two reds plus 100 filler words under BM25. TF-IDF reverses that order.
+Ties use document IDs. Scores are query-specific, never probabilities.
+
+An early IN subquery caused expensive FTS row lookups. Two sequential MATCH
+scans and a Python ID set reduced repeated seeks. Limits bound excerpt work.
+Scores and candidate IDs still scale with match count. Broad prefixes can
+expand many terms. The first test of integrity checking left an implicit
+transaction open, fixed by enclosing the check in a connection context.
+
+### Performance
+
+Windows 11 build 26300, AMD64 Family 25 Model 68, 12 logical processors,
+Python 3.13.7, SQLite 3.50.4. Run python -B benchmark.py. Deterministic
+Week 3 TXT corpus, warmed file reads, one build per configuration, no forced
+cache flush. All times in ms. Construction excludes schema opening. Migration
+includes open and commit. Queries use the closed then reopened migrated DB.
+Database sizes in bytes exclude transient journals.
+
+| Files | RAM build | v1 build | v2 dual build | Migration | Reopen | v1 bytes | v2 fresh or migrated | Extra |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 49.2207 | 75.997 | 94.0921 | 29.4711 | 2.6761 | 212992 | 245760 | 32768 |
+| 1000 | 395.8285 | 590.7318 | 782.6291 | 134.7905 | 2.535 | 1814528 | 1949696 | 135168 |
+
+First pass in execution order. TF and BM are all matching documents, TF10
+and BM10 cap displayed documents at ten. Older modes return all matching
+lines. Prefix is ranked-only and uses an independent Python token reference.
+
+| Files | Query | Scan | RAM | SQL | TF | TF10 | BM | BM10 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | network | 40.147 | .2725 | 1.5597 | 2.2278 | .8641 | 1.3871 | .5616 |
+| 100 | 0 | 48.8207 | .0798 | .4559 | .4765 | .3907 | .4135 | .3555 |
+| 100 | network security | 42.5932 | .2518 | 1.0876 | 1.3678 | .8423 | 1.5885 | .6354 |
+| 100 | "computer network" | 39.2348 | .248 | 2.8551 | 2.0203 | .8389 | 2.4693 | .5706 |
+| 100 | absent | 42.6858 | .0202 | .2394 | .2225 | .2087 | .1917 | .2336 |
+| 100 | net* | - | - | - | 3.1845 | 1.1072 | 1.4243 | .5493 |
+| 1000 | network | 375.9533 | 3.1114 | 13.952 | 14.7015 | 2.2817 | 14.4123 | 1.8995 |
+| 1000 | 0 | 399.5016 | .0568 | .3925 | .4172 | .3151 | .277 | .2601 |
+| 1000 | network security | 360.3826 | 2.8758 | 8.7653 | 9.6519 | 2.5495 | 8.0323 | 1.1665 |
+| 1000 | "computer network" | 347.0457 | 2.1566 | 11.2734 | 13.3739 | 3.4609 | 11.712 | 1.6655 |
+| 1000 | absent | 384.714 | .020 | .2264 | .2259 | .1932 | .1797 | .192 |
+| 1000 | net* | - | - | - | 13.7016 | 2.3196 | 12.1018 | 2.2991 |
+
+Five more passes. Each cell gives mean / median / nearest-rank p95 in ms.
+Shared queries have 25 observations per engine per size. Prefix has five.
+
+| Retrieval | 100 files | 1000 files |
+| --- | --- | --- |
+| Scan | 42.2373 / 41.7132 / 46.727 | 368.0409 / 361.2367 / 406.7499 |
+| RAM | .2442 / .2731 / .5368 | 1.8434 / 2.2584 / 5.2201 |
+| SQL | 1.2283 / 1.4083 / 2.4951 | 7.9091 / 8.0602 / 20.3236 |
+| TF | 1.3088 / 1.456 / 2.5943 | 8.3074 / 9.687 / 20.0946 |
+| BM | 1.4071 / 1.5978 / 2.76 | 7.7162 / 8.8958 / 18.3477 |
+| TF10 | .6679 / .6807 / 1.381 | 1.8634 / 2.2533 / 4.54 |
+| BM10 | .6121 / .6254 / 1.085 | 1.1765 / 1.354 / 2.7125 |
+| Prefix TF | 2.2591 / 2.2944 / 2.6689 | 15.9134 / 13.8521 / 20.9867 |
+| Prefix BM | 2.0085 / 1.7833 / 2.9627 | 15.113 / 13.4937 / 19.4588 |
+| Prefix TF10 | .8316 / .7311 / 1.1131 | 2.7939 / 2.2415 / 4.0762 |
+| Prefix BM10 | .8701 / .9998 / 1.088 | 1.9191 / 1.8942 / 2.1419 |
+
+All 60 shared query rounds matched by document set. All 12 prefix rounds
+matched the reference. Every limited list matched the first ten full hits.
+Repeated observations are correlated and ordered. These small warm fixtures
+cannot establish cold starts or long-term performance at scale.
+
+### Relevance evaluation
+
+Run python -B evaluate.py. Nine synthetic files, three fixed queries, with
+two grade-2 useful guides per query. Grade 1 mentions and grade 0 unrelated
+files are nonrelevant for binary metrics. Each cell gives top-one accuracy /
+precision at five / reciprocal rank of first useful hit. Empty slots count
+against precision. Only four files qualify per query, so 0.4 is the ceiling.
+
+| Query | TF-IDF | BM25 |
+| --- | --- | --- |
+| backup | 0 / .4 / .5 | 1 / .4 / 1 |
+| network security | 0 / .4 / .5 | 1 / .4 / 1 |
+| "solar power" | 0 / .4 / .5 | 0 / .4 / .5 |
+| Mean | 0 / .4 / .5 | .6667 / .4 / .8333 |
+
+TF-IDF put the repetitive catalog first twice and won a tie for solar power
+by traversal order. BM25 favored short topical guides on the first two
+queries but ranked a brief itinerary first for solar power. Its exact phrase
+did not occur in the filename solar.txt. This fixture checks ranking behavior,
+not general real-world relevance.
+
+### Phase 1 retrospective
+
+Week 1 established local traversal, literal matching and safe error handling.
+It works well for exact fragments but repeats all file I/O. Week 2 introduced
+Unicode tokens, brute-force reference results, dictionaries, intersections and
+positional phrases. RAM minimizes repeated full-result latency but needs a
+rebuild after exit. Week 3 added keys, joins, transactions and persistent
+snapshots, exchanging disk space and SQL overhead for fast reopening. Week 4
+adds virtual tables, safe expression compilation, corpus statistics, rank
+evaluation and limited excerpt retrieval. Keeping two disk indexes adds
+7.45 percent to the 1000-file v1 size and increases construction time.
+Manual refresh and unencrypted TXT snapshots remain limitations.
+
+Phase 2 can feed new line extractors through core.extract_lines while keeping
+the same query, ranking and presentation interfaces. Large documents, broad
+prefixes, incremental updates and real relevance judgments need future work.

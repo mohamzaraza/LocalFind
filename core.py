@@ -38,7 +38,10 @@ class SearchResult:
 def discover_files(root: Path, on_error: Callable[[OSError], None]) -> Iterator[Path]:
     """Walk in stable order and report inaccessible directories."""
     for directory, folders, files in os.walk(root, onerror=on_error):
-        folders.sort()
+        folders[:] = sorted(name for name in folders if name.casefold() not in
+                            {".git", ".localfind", "__pycache__"} and
+                            (not os.getenv("LOCALFIND_DATA") or
+                             Path(directory, name).resolve() != Path(os.environ["LOCALFIND_DATA"]).resolve()))
         for name in sorted(files):
             if name.lower().endswith(".txt"):
                 path = Path(directory) / name
@@ -64,14 +67,19 @@ def validate_directory(root: Path) -> None:
         raise NotADirectoryError(f"Not a directory: {root}")
 
 
+def extract_lines(path: Path) -> list[str]:
+    """Return original logical lines for the shared indexing pipeline."""
+    with path.open(encoding="utf-8-sig") as stream:
+        return [line.rstrip("\n") for line in stream]
+
+
 def read_documents(root: Path, errors: list[str]) -> Iterator[tuple[Path, list[str]]]:
     """Yield complete UTF-8 documents in discovery order, recording skipped files."""
     validate_directory(root)
     for path in discover_files(root, lambda exc: errors.append(str(exc))):
         relative = path.relative_to(root)
         try:
-            with path.open(encoding="utf-8-sig") as stream:
-                lines = [line.rstrip("\n") for line in stream]
+            lines = extract_lines(path)
         except UnicodeDecodeError:
             errors.append(f"{relative}: invalid UTF-8")
         except OSError as exc:
