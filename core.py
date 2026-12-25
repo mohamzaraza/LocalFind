@@ -62,3 +62,19 @@ def validate_directory(root: Path) -> None:
         raise FileNotFoundError(f"Directory does not exist: {root}")
     if not root.is_dir():
         raise NotADirectoryError(f"Not a directory: {root}")
+
+
+def read_documents(root: Path, errors: list[str]) -> Iterator[tuple[Path, list[str]]]:
+    """Yield complete UTF-8 documents in discovery order, recording skipped files."""
+    validate_directory(root)
+    for path in discover_files(root, lambda exc: errors.append(str(exc))):
+        relative = path.relative_to(root)
+        try:
+            with path.open(encoding="utf-8-sig") as stream:
+                lines = [line.rstrip("\n") for line in stream]
+        except UnicodeDecodeError:
+            errors.append(f"{relative}: invalid UTF-8")
+        except OSError as exc:
+            errors.append(str(exc))
+        else:
+            yield relative, lines

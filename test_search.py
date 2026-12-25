@@ -79,7 +79,8 @@ class SearchTests(unittest.TestCase):
 
     def test_interactive_session(self) -> None:
         out, err = io.StringIO(), io.StringIO()
-        with patch("sys.argv", ["search.py", str(self.root)]), redirect_stdout(out), redirect_stderr(err):
+        args = ["search.py", str(self.root), "--db", str(self.root / "test.db")]
+        with patch("sys.argv", args), redirect_stdout(out), redirect_stderr(err):
             with patch("builtins.input", side_effect=["", "FOX", "absent", ":quit"]):
                 self.assertEqual(search.main(), 0)
         self.assertIn("non-empty", err.getvalue())

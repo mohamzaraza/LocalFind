@@ -27,3 +27,9 @@ secrets*
 .pytest_cache/
 build/
 dist/
+
+# LocalFind snapshots and SQLite sidecars
+.localfind/
+*-journal
+*-wal
+*-shm
